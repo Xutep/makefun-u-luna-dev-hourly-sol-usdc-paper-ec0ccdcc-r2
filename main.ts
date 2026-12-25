@@ -62,6 +62,7 @@ function dd(symbol: string): number {
 }
 
 // Momentum and trend, penalized by volatility and drawdown from the high.
+// Score units are log-return-like; higher is stronger, penalties subtract.
 function score(symbol: string): number {
   return 2 * ret(symbol, 6) + 1.2 * ret(symbol, 12) +
     0.6 * ret(symbol, 24) + 1.5 * emaGap(symbol) -
