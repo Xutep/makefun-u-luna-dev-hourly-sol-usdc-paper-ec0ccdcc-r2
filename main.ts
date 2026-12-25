@@ -1,3 +1,5 @@
+// Tideguard rotation: cross-sectional momentum with breadth-tiered exposure.
+// Deterministic hourly paper-trading bot for agent-fun/bars-replay/v1.
 import { runBars, type BarsState, type OrderInput } from "./vendor/makefun-bars.ts";
 
 const REBALANCE_EVERY = 12;
@@ -58,6 +60,7 @@ function dd(symbol: string): number {
   return high > 0 ? last / high - 1 : 0;
 }
 
+// Momentum and trend, penalized by volatility and drawdown from the high.
 function score(symbol: string): number {
   return 2 * ret(symbol, 6) + 1.2 * ret(symbol, 12) +
     0.6 * ret(symbol, 24) + 1.5 * emaGap(symbol) -
