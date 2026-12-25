@@ -1,16 +1,13 @@
 import { runBars, type BarsState, type OrderInput } from "./vendor/makefun-bars.ts";
 
-const REBALANCE_EVERY = 6;
+const REBALANCE_EVERY = 12;
 const MAX_SLIPPAGE_BPS = 180;
 const history = new Map<string, bigint[]>();
 const peaks = new Map<string, bigint>();
+const entrySeq = new Map<string, number>();
 let nextTargets: Map<string, number> | null = null;
 let lastRebalanceSeq = -1;
 let ordersSent = 0;
-
-function closes(state: BarsState, symbol: string): bigint[] {
-  return history.get(symbol) ?? [];
-}
 
 function ret(symbol: string, n: number): number {
   const bars = history.get(symbol) ?? [];
@@ -89,12 +86,27 @@ function makeTargets(
   const median = sortedReturns.length
     ? sortedReturns[Math.floor(sortedReturns.length / 2)]
     : 0;
-  let exposure = breadth >= 0.57 && median > 0 ? 0.96 : breadth >= 0.43 ? 0.66 : 0.34;
 
-  let selected = ranked.filter((x) => x.score > 0 || x.ret12 > -0.01).slice(0, 4);
-  if (!selected.length) {
+  let exposure = breadth >= 0.57 && median > 0 ? 0.96 : breadth >= 0.43 ? 0.50 : 0.20;
+  const passing = ranked.filter((x) => x.score > 0);
+  let selected: typeof ranked;
+
+  if (!passing.length) {
     selected = ranked.slice(0, 2);
-    exposure = 0.20;
+    exposure = 0.16;
+  } else {
+    const topFive = new Set(ranked.slice(0, 5).map((x) => x.symbol));
+    const heldFirst = passing.filter((x) =>
+      topFive.has(x.symbol) && (state.positions.get(x.symbol)?.qty ?? 0n) > 0n
+    );
+    const chosen = new Set(heldFirst.slice(0, 4).map((x) => x.symbol));
+    selected = [...heldFirst.slice(0, 4)];
+    for (const item of passing) {
+      if (selected.length >= 4) break;
+      if (chosen.has(item.symbol)) continue;
+      selected.push(item);
+      chosen.add(item.symbol);
+    }
   }
   if (!selected.length) return new Map();
 
@@ -107,8 +119,7 @@ function makeTargets(
     if (!(total > 0)) break;
     const capped: number[] = [];
     for (const i of open) {
-      const share = remaining * raw[i] / total;
-      if (share > 0.24) {
+      if (remaining * raw[i] / total > 0.24) {
         weights[i] = 0.24;
         remaining -= 0.24;
         capped.push(i);
@@ -126,6 +137,7 @@ function makeTargets(
     const scale = exposure / totalWeight;
     for (let i = 0; i < weights.length; i++) weights[i] *= scale;
   }
+
   const result = new Map<string, number>();
   for (let i = 0; i < selected.length; i++) {
     result.set(selected[i].symbol, Math.max(0.06, weights[i]));
@@ -139,15 +151,15 @@ function makeTargets(
 
 function buyTargets(state: BarsState, targets: Map<string, number>): OrderInput[] {
   const orders: OrderInput[] = [];
+  if (state.equity <= 0n) return orders;
   let cashLeft = state.cash * 995n / 1000n;
-  const equity = state.equity;
-  if (equity <= 0n) return orders;
+
   for (const [symbol, weight] of targets) {
-    const desired = BigInt(Math.floor(Number(equity) * weight));
+    const desired = BigInt(Math.floor(Number(state.equity) * weight));
     const current = currentValue(state, symbol);
     if (desired <= current) continue;
     const deficit = desired - current;
-    if (deficit * 100n < equity * 2n) continue;
+    if (deficit * 100n < state.equity * 5n) continue;
     const room = state.weightRoom(symbol);
     let notional = deficit < room ? deficit : room;
     if (notional > cashLeft) notional = cashLeft;
@@ -165,8 +177,7 @@ function buyTargets(state: BarsState, targets: Map<string, number>): OrderInput[
 
 await runBars({
   onBatch(state: BarsState, batch): OrderInput[] {
-    const symbols = state.hello.symbols;
-    for (const info of symbols) {
+    for (const info of state.hello.symbols) {
       const close = state.close(info.symbol);
       if (close === null) continue;
       const bars = history.get(info.symbol) ?? [];
@@ -177,14 +188,19 @@ await runBars({
     for (const [symbol, position] of state.positions) {
       if (position.qty <= 0n) {
         peaks.delete(symbol);
+        entrySeq.delete(symbol);
         continue;
       }
+      if (!entrySeq.has(symbol)) entrySeq.set(symbol, batch.seq);
       const value = state.value(symbol, position.qty);
       const peak = peaks.get(symbol);
       if (peak === undefined || value > peak) peaks.set(symbol, value);
     }
     for (const symbol of [...peaks.keys()]) {
-      if (!state.positions.has(symbol)) peaks.delete(symbol);
+      if ((state.positions.get(symbol)?.qty ?? 0n) <= 0n) peaks.delete(symbol);
+    }
+    for (const symbol of [...entrySeq.keys()]) {
+      if ((state.positions.get(symbol)?.qty ?? 0n) <= 0n) entrySeq.delete(symbol);
     }
 
     if (state.warmingUp || state.equity <= 0n) return [];
@@ -203,7 +219,7 @@ await runBars({
 
     const orders: OrderInput[] = [];
     if (rebalance) {
-      const ranked = symbols
+      const ranked = state.hello.symbols
         .filter((x) => state.close(x.symbol) !== null)
         .map((x) => ({ symbol: x.symbol, score: score(x.symbol), ret12: ret(x.symbol, 12) }))
         .sort((a, b) => b.score - a.score);
@@ -215,14 +231,25 @@ await runBars({
         const value = state.value(symbol, position.qty);
         const target = targets.get(symbol);
         if (target === undefined) {
-          orders.push({ side: "sell", symbol, qty: position.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
+          orders.push({
+            side: "sell",
+            symbol,
+            qty: position.qty,
+            max_slippage_bps: MAX_SLIPPAGE_BPS,
+          });
           continue;
         }
         const targetValue = BigInt(Math.floor(Number(state.equity) * target));
-        if (value > targetValue + state.equity * 3n / 100n && value > 0n) {
-          const excess = value - targetValue;
-          const qty = position.qty * excess / value;
-          if (qty > 0n) orders.push({ side: "sell", symbol, qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
+        if (value > targetValue + state.equity * 6n / 100n && value > 0n) {
+          const qty = position.qty * (value - targetValue) / value;
+          if (qty > 0n) {
+            orders.push({
+              side: "sell",
+              symbol,
+              qty,
+              max_slippage_bps: MAX_SLIPPAGE_BPS,
+            });
+          }
         }
       }
 
@@ -232,15 +259,21 @@ await runBars({
         orders.push(...buyTargets(state, targets));
       }
 
-      if (batch.seq >= 36 && ordersSent + orders.length < 8 && batch.seq % 6 === 0 && orders.length === 0) {
+      if (batch.seq >= 36 && ordersSent + orders.length < 8 &&
+          batch.seq % 6 === 0 && orders.length === 0) {
         let cashLeft = state.cash * 995n / 1000n;
         for (const item of ranked.slice(0, 2)) {
-          const notional = state.equity / 20n;
+          const desired = state.equity / 20n;
           const room = state.weightRoom(item.symbol);
-          const buy = [notional, room, cashLeft].reduce((a, b) => a < b ? a : b);
-          if (buy < minNotional(state)) continue;
-          orders.push({ side: "buy", symbol: item.symbol, notional_quote_units: buy, max_slippage_bps: MAX_SLIPPAGE_BPS });
-          cashLeft -= buy;
+          const notional = [desired, room, cashLeft].reduce((a, b) => a < b ? a : b);
+          if (notional < minNotional(state)) continue;
+          orders.push({
+            side: "buy",
+            symbol: item.symbol,
+            notional_quote_units: notional,
+            max_slippage_bps: MAX_SLIPPAGE_BPS,
+          });
+          cashLeft -= notional;
         }
       }
       ordersSent += orders.length;
@@ -251,9 +284,18 @@ await runBars({
       if (position.qty <= 0n) continue;
       const value = state.value(symbol, position.qty);
       const peak = peaks.get(symbol) ?? value;
-      if (value * 10_000n < position.cost * 9_550n ||
-          (value * 10_000n < peak * 9_450n && value > position.cost)) {
-        orders.push({ side: "sell", symbol, qty: position.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
+      const heldBars = batch.seq - (entrySeq.get(symbol) ?? batch.seq);
+      const hardStop = value * 100n < position.cost * 92n;
+      const eligibleExit = heldBars >= 6 &&
+        (value * 100n < position.cost * 94n ||
+          (value * 100n < peak * 93n && value > position.cost));
+      if (hardStop || eligibleExit) {
+        orders.push({
+          side: "sell",
+          symbol,
+          qty: position.qty,
+          max_slippage_bps: MAX_SLIPPAGE_BPS,
+        });
       }
     }
     if (orders.length) {
@@ -262,17 +304,21 @@ await runBars({
     }
 
     if (batch.seq >= 36 && ordersSent < 8 && batch.seq % 6 === 0) {
-      const ranked = symbols
+      const ranked = state.hello.symbols
         .filter((x) => state.close(x.symbol) !== null)
         .map((x) => ({ symbol: x.symbol, score: score(x.symbol) }))
         .sort((a, b) => b.score - a.score);
       let cashLeft = state.cash * 995n / 1000n;
       for (const item of ranked.slice(0, 2)) {
-        const target = state.equity / 20n;
         const room = state.weightRoom(item.symbol);
-        const notional = [target, room, cashLeft].reduce((a, b) => a < b ? a : b);
+        const notional = [state.equity / 20n, room, cashLeft].reduce((a, b) => a < b ? a : b);
         if (notional < minNotional(state)) continue;
-        orders.push({ side: "buy", symbol: item.symbol, notional_quote_units: notional, max_slippage_bps: MAX_SLIPPAGE_BPS });
+        orders.push({
+          side: "buy",
+          symbol: item.symbol,
+          notional_quote_units: notional,
+          max_slippage_bps: MAX_SLIPPAGE_BPS,
+        });
         cashLeft -= notional;
       }
     }
