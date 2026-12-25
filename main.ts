@@ -154,6 +154,7 @@ function makeTargets(
   return result;
 }
 
+// Buys respect cash, the per-symbol weight cap, and the minimum notional.
 function buyTargets(state: BarsState, targets: Map<string, number>): OrderInput[] {
   const orders: OrderInput[] = [];
   if (state.equity <= 0n) return orders;
