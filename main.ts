@@ -3,7 +3,8 @@
 import { runBars, type BarsState, type OrderInput } from "./vendor/makefun-bars.ts";
 
 const REBALANCE_EVERY = 12;
-const MAX_SLIPPAGE_BPS = 180;
+// Cap fill slippage at 1.6%: wider moves are likelier noise than signal.
+const MAX_SLIPPAGE_BPS = 160;
 const history = new Map<string, bigint[]>();
 const peaks = new Map<string, bigint>();
 const entrySeq = new Map<string, number>();
